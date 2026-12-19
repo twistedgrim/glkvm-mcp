@@ -89,7 +89,7 @@ class SmokeTest(unittest.TestCase):
         payload = {"host": "kvm.example.test", "username": "admin", "password": "test-only"}
         response = subprocess.CompletedProcess([], 0, stdout=json.dumps(payload).encode())
         with patch.dict(os.environ, {"GLKVM_CREDENTIALS_FILE": "/tmp/test.sops.json"}), patch.object(mod.subprocess, "run", return_value=response) as run:
-            self.assertEqual(mod._load_credentials(), tuple(payload.values()))
+            self.assertEqual(mod._load_credentials(), (*payload.values(), None))
             self.assertEqual(run.call_args.args[0], ["sops", "--decrypt", "--output-type", "json", "/tmp/test.sops.json"])
 
     def test_selects_only_configured_profiles(self):
@@ -99,8 +99,8 @@ class SmokeTest(unittest.TestCase):
         payload = {"default_profile": "cometx", "profiles": {"cometx": default, "comet-q": comet_q}}
         response = subprocess.CompletedProcess([], 0, stdout=json.dumps(payload).encode())
         with patch.dict(os.environ, {"GLKVM_CREDENTIALS_FILE": "/tmp/test.sops.json"}), patch.object(mod.subprocess, "run", return_value=response):
-            self.assertEqual(mod._load_credentials(), tuple(default.values()))
-            self.assertEqual(mod._load_credentials("comet-q"), tuple(comet_q.values()))
+            self.assertEqual(mod._load_credentials(), (*default.values(), "cometx"))
+            self.assertEqual(mod._load_credentials("comet-q"), (*comet_q.values(), "comet-q"))
             with self.assertRaisesRegex(RuntimeError, "Select a configured KVM profile"):
                 mod._load_credentials("https://other.example.test")
 

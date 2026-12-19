@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import asyncio
-from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -39,10 +37,7 @@ class SwitchTest(unittest.IsolatedAsyncioTestCase):
             return self.responses.pop(0)
 
         self.http = httpx.AsyncClient(transport=httpx.MockTransport(handle))
-        self.mod._conn = SimpleNamespace(
-            base_url="https://kvm.example.test", http=self.http,
-            held={}, send_lock=asyncio.Lock(),
-        )
+        self.mod._conn = self.mod.Connection("https://kvm.example.test", self.http, None)
 
     async def asyncTearDown(self):
         await self.http.aclose()
@@ -67,9 +62,12 @@ class SwitchTest(unittest.IsolatedAsyncioTestCase):
         self.queue({"ok": True})
         self.queue(state(1, False))
         self.queue(state(1, True))
+        self.queue({"ok": True, "result": {"streamer": {"hdmi": {"signal": True}}}})
         result = await self.mod.kvm_switch_port(1)
         self.assertEqual(result["active_port"], 1)
         self.assertTrue(result["synced"])
+        self.assertTrue(result["video_signal"])
+        self.assertEqual(self.requests[-1].url.path, "/api/streamer")
         post = self.requests[1]
         self.assertEqual(post.method, "POST")
         self.assertEqual(post.url.path, "/api/switch/set_active")

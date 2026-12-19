@@ -120,6 +120,16 @@ If confirmation times out, inspect status before retrying or sending input.
 `timeout_s` bounds the confirmation polling window (default 10, range 0.1–30);
 individual HTTP requests also have their own timeout.
 
+After a confirmed change to a video-linked port, `kvm_switch_port` waits up to
+5 additional seconds for `/api/streamer` to report HDMI readiness. `video_signal`
+is `true` when ready, `false` if the signal stayed down, or `null` if unavailable.
+The field is omitted when no switch was needed or no video link was reported.
+A synced switch can still show a temporary NO VIDEO frame.
+
+Missing switch labels are filled by port index from `/api/system/get_config`
+(`result.config.port_names`). Existing labels win. Reconnect to refresh the
+cached names or retry an unavailable config endpoint.
+
 ```python
 original = kvm_switch_status()["active_port"]
 try:
@@ -151,6 +161,15 @@ finally:
 |------|-------------|
 | `kvm_screenshot(preview?, max_width?, quality?)` | Capture JPEG frame as MCP image content |
 | `kvm_screenshot_to_file(path, preview?, ...)` | Capture and save to disk |
+
+### CometX (GL-RM4PE)
+
+Use the `cometx` profile (explicit or default) to subscribe to video on the
+control WebSocket (`stream=true`). For single-device files without profiles,
+a hostname starting with the DNS label `cometx` also enables this behavior.
+The subscription keeps the streamer running without a browser. Snapshot
+requests retry HTTP 503 every 250 ms within a shared 5-second warmup window
+for preview and full capture. Other devices keep `stream=false` and skip retries.
 
 ### Comet Q (GL-RMQ1)
 

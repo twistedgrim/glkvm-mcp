@@ -59,6 +59,9 @@ STALE_S = 0.250                # release a held key if not refreshed in 250 ms
 WATCHDOG_PERIOD_S = 0.040
 WS_PING_PERIOD_S = 1.0
 HTTP_TIMEOUT_S = 10.0
+SNAPSHOT_WARMUP_S = 5.0         # Comet X answers 503 for ~1 s while its streamer starts
+SNAPSHOT_RETRY_S = 0.25
+VIDEO_SIGNAL_WAIT_S = 5.0       # Comet X serves a "NO VIDEO" placeholder for ~2 s after a port switch
 
 LOG = logging.getLogger("glkvm_mcp")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -167,6 +170,9 @@ class Connection:
     watchdog: Optional[asyncio.Task] = None
     pinger: Optional[asyncio.Task] = None
     live_snapshot_fallback: bool = False
+    cometx: bool = False
+    port_names: Optional[list[str]] = None
+    port_names_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 _conn: Optional[Connection] = None
@@ -193,7 +199,37 @@ async def _switch_state(conn: Connection) -> dict:
     state = data.get("result")
     if not data.get("ok") or not isinstance(state, dict):
         raise RuntimeError("Device returned an unsuccessful switch-state response.")
+    ports = state.get("model", {}).get("ports", [])
+    if isinstance(ports, list) and any(isinstance(p, dict) and not p.get("name") for p in ports):
+        async with conn.port_names_lock:
+            if conn.port_names is None:
+                conn.port_names = await _gl_port_names(conn)
+            names = conn.port_names
+        for index, port in enumerate(ports):
+            if isinstance(port, dict) and not port.get("name") and index < len(names):
+                port["name"] = names[index]
     return state
+
+
+async def _gl_port_names(conn: Connection) -> list[str]:
+    """Port names set in the GL.iNet web UI.
+
+    Comet X keeps them in /api/system/get_config (config.port_names); /api/switch
+    leaves model.ports[].name empty. Other kvmd builds lack the endpoint, so any
+    failure means "no names". Fetched once per connection.
+    """
+    try:
+        response = await conn.http.get(f"{conn.base_url}/api/system/get_config")
+        response.raise_for_status()
+        data = response.json()
+        if data.get("ok") is False:
+            return []
+        raw = data["result"]["config"]["port_names"]
+        if isinstance(raw, list):
+            return [n if isinstance(n, str) else "" for n in raw]
+    except (httpx.HTTPError, ValueError, AttributeError, KeyError, TypeError):
+        pass
+    return []
 
 
 def _switch_summary(state: dict) -> dict:
@@ -238,7 +274,9 @@ async def kvm_switch_port(port: int, timeout_s: float = 10.0) -> dict[str, Any]:
     input, so verify the returned selection and a screenshot before typing.
     Selection persists until changed. On timeout the selection is uncertain;
     inspect kvm_switch_status() before retrying. Does not send host input or
-    power commands. Held keys must be released before switching.
+    power commands. Held keys must be released before switching. After a
+    linked input switches, allow up to 5 more seconds for video_signal
+    (true, false, or null if HDMI telemetry is unavailable).
     """
     if isinstance(port, bool) or not isinstance(port, int) or port < 0:
         raise ValueError("port must be a nonnegative integer (zero-based).")
@@ -266,6 +304,8 @@ async def kvm_switch_port(port: int, timeout_s: float = 10.0) -> dict[str, Any]:
             state = await _switch_state(conn)
             summary = _switch_summary(state)
             if summary["active_port"] == port and summary["synced"]:
+                if port < len(summary["ports"]) and summary["ports"][port]["video_link"]:
+                    summary["video_signal"] = await _wait_video_signal(conn)
                 return summary
             if time.monotonic() >= deadline:
                 raise RuntimeError(
@@ -273,6 +313,39 @@ async def kvm_switch_port(port: int, timeout_s: float = 10.0) -> dict[str, Any]:
                     "Inspect kvm_switch_status() before sending input."
                 )
             await asyncio.sleep(0.25)
+
+
+async def _wait_video_signal(conn: Connection) -> Optional[bool]:
+    """Wait until the streamer reports an HDMI signal on the newly selected input.
+
+    "synced" only means the switch is done. Comet X keeps serving a "NO VIDEO"
+    placeholder (or a non-JPEG buffer) for ~2 s until streamer.hdmi.signal turns
+    true, so a screenshot taken right after switching shows the wrong picture.
+    Returns True/False, or None when the device does not report the field.
+    """
+    signal = None
+
+    async def poll():
+        nonlocal signal
+        while True:
+            response = await conn.http.get(f"{conn.base_url}/api/streamer")
+            response.raise_for_status()
+            data = response.json()
+            if data.get("ok") is False:
+                return None
+            signal = data["result"]["streamer"]["hdmi"]["signal"]
+            if not isinstance(signal, bool):
+                return None
+            if signal:
+                return True
+            await asyncio.sleep(SNAPSHOT_RETRY_S)
+
+    try:
+        return await asyncio.wait_for(poll(), VIDEO_SIGNAL_WAIT_S)
+    except asyncio.TimeoutError:
+        return signal
+    except (httpx.HTTPError, ValueError, AttributeError, KeyError, TypeError):
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -390,7 +463,7 @@ class ConnectResult(TypedDict):
     message: str
 
 
-def _load_credentials(profile: str | None = None) -> tuple[str, str, str]:
+def _load_credentials(profile: str | None = None) -> tuple[str, str, str, str | None]:
     path = os.environ.get("GLKVM_CREDENTIALS_FILE")
     if not path:
         raise RuntimeError("Set GLKVM_CREDENTIALS_FILE to a SOPS-encrypted JSON or YAML file.")
@@ -407,6 +480,7 @@ def _load_credentials(profile: str | None = None) -> tuple[str, str, str]:
         selected = profile if profile is not None else credentials.get("default_profile")
         if not isinstance(profiles, dict) or not isinstance(selected, str) or selected not in profiles:
             raise RuntimeError("Select a configured KVM profile by name or set default_profile in the credential file.")
+        profile = selected
         credentials = profiles[selected]
     elif profile is not None:
         raise RuntimeError("Named KVM profiles require a profiles map in the credential file.")
@@ -419,13 +493,13 @@ def _load_credentials(profile: str | None = None) -> tuple[str, str, str]:
     parsed = urlparse(host if "://" in host else f"https://{host}")
     if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment or parsed.path not in ("", "/"):
         raise RuntimeError("KVM credential host must be an HTTPS hostname without credentials or a path.")
-    return host, credentials["username"], credentials["password"]
+    return host, credentials["username"], credentials["password"], profile
 
 
 @mcp.tool(annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True})
 async def kvm_connect(profile: str | None = None) -> ConnectResult:
     """Connect to a named local SOPS profile or the configured default. Accepts no host or secrets."""
-    host, username, password = await asyncio.to_thread(_load_credentials, profile)
+    host, username, password, profile = await asyncio.to_thread(_load_credentials, profile)
     global _conn
     if _conn is not None:
         await kvm_disconnect()  # type: ignore[func-returns-value]
@@ -459,7 +533,10 @@ async def kvm_connect(profile: str | None = None) -> ConnectResult:
     # Open the control WebSocket. Pass the token as a query param so we don't
     # have to fight the websockets lib's cookie handling.
     ws_scheme = "wss" if parsed.scheme == "https" else "ws"
-    ws_url = f"{ws_scheme}://{parsed.netloc}/api/ws?auth_token={token}&stream=false"
+    # Legacy single-device files have no profile; recognize the CometX hostname there.
+    cometx = profile == "cometx" or (profile is None and parsed.hostname.split('.')[0] == "cometx")
+    stream = "true" if cometx else "false"
+    ws_url = f"{ws_scheme}://{parsed.netloc}/api/ws?auth_token={token}&stream={stream}"
     import ssl as _ssl
     sslctx = _ssl.create_default_context()
     sslctx.check_hostname = False
@@ -476,7 +553,7 @@ async def kvm_connect(profile: str | None = None) -> ConnectResult:
         await http.aclose()
         raise RuntimeError("KVM control connection failed.") from None
 
-    conn = Connection(base_url=base_url, http=http, ws=ws, live_snapshot_fallback=profile == "comet-q")
+    conn = Connection(base_url, http, ws, live_snapshot_fallback=profile == "comet-q", cometx=cometx)
     conn.watchdog = asyncio.create_task(_watchdog_loop(conn), name="glkvm-watchdog")
     conn.pinger = asyncio.create_task(_pinger_loop(conn), name="glkvm-pinger")
     _conn = conn
@@ -832,24 +909,42 @@ async def _capture_live_jpeg(conn: Connection, max_width: int | None, quality: i
         return buffer.getvalue()
 
 
+async def _snapshot_get(conn: Connection, url: str, params: dict[str, str], deadline: float) -> httpx.Response:
+    """GET a snapshot, waiting out 503 while the streamer starts.
+
+    Comet Q keeps the immediate 503 so its live-frame fallback is not delayed.
+    """
+    response = await conn.http.get(url, params=params)
+    while conn.cometx and response.status_code == 503:
+        if deadline - time.monotonic() <= SNAPSHOT_RETRY_S:
+            break
+        await asyncio.sleep(SNAPSHOT_RETRY_S)
+        try:
+            response = await asyncio.wait_for(conn.http.get(url, params=params), deadline - time.monotonic())
+        except asyncio.TimeoutError:
+            break
+    return response
+
+
 async def _get_snapshot(conn: Connection, preview: bool, max_width: int, quality: int) -> httpx.Response:
     quality = max(1, min(100, int(quality)))
     max_width = max(1, int(max_width))
     params = {"allow_offline": "true"}
     url = f"{conn.base_url}/api/streamer/snapshot"
+    deadline = time.monotonic() + SNAPSHOT_WARMUP_S
     if preview:
-        response = await conn.http.get(url, params={
+        response = await _snapshot_get(conn, url, {
             **params,
             "preview": "true",
             "preview_max_width": str(max_width),
             "preview_quality": str(quality),
-        })
+        }, deadline)
         # Older Comet Q firmware can reject preview while serving a valid full frame.
         if response.status_code != 500 and not (conn.live_snapshot_fallback and response.status_code == 503):
             _check_snapshot_status(response)
             if _is_jpeg(response.content):
                 return response
-    response = await conn.http.get(url, params=params)
+    response = await _snapshot_get(conn, url, params, deadline)
     if response.status_code not in (500, 503) or not conn.live_snapshot_fallback:
         _check_snapshot_status(response)
     if response.is_success and _is_jpeg(response.content):
