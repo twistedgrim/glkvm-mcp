@@ -58,7 +58,9 @@ MOD_GAP_S = 0.005              # 5 ms between modifier and main key
 STALE_S = 0.250                # release a held key if not refreshed in 250 ms
 WATCHDOG_PERIOD_S = 0.040
 WS_PING_PERIOD_S = 1.0
+WS_CLOSE_TIMEOUT_S = 1.0
 HTTP_TIMEOUT_S = 10.0
+LIVE_CAPTURE_TIMEOUT_S = 15.0
 SNAPSHOT_WARMUP_S = 5.0         # Comet X answers 503 for ~1 s while its streamer starts
 SNAPSHOT_RETRY_S = 0.25
 VIDEO_SIGNAL_WAIT_S = 5.0       # Comet X serves a "NO VIDEO" placeholder for ~2 s after a port switch
@@ -150,7 +152,7 @@ MODIFIER_KEYS = {
 def resolve_key_name(name: str) -> str:
     """Accept user-friendly key names or W3C codes and return the canonical W3C code."""
     if not name:
-        raise ValueError("empty key name")
+        raise ToolError("empty key name")
     # Already a W3C-style code
     if name in CHAR_TO_KEY.values() or name.startswith(("Key", "Digit", "Numpad", "Arrow", "F")):
         return name
@@ -180,7 +182,7 @@ _conn: Optional[Connection] = None
 
 def _require_conn() -> Connection:
     if _conn is None:
-        raise RuntimeError("Not connected. Call kvm_connect(host, username, password) first.")
+        raise ToolError("Not connected. Call kvm_connect() first.")
     return _conn
 
 
@@ -193,12 +195,12 @@ mcp = MCPServer("glkvm")
 async def _switch_state(conn: Connection) -> dict:
     response = await conn.http.get(f"{conn.base_url}/api/switch")
     if response.status_code in (404, 405):
-        raise RuntimeError("This device does not expose the PiKVM switch API.")
+        raise ToolError("This device does not expose the PiKVM switch API.")
     response.raise_for_status()
     data = response.json()
     state = data.get("result")
     if not data.get("ok") or not isinstance(state, dict):
-        raise RuntimeError("Device returned an unsuccessful switch-state response.")
+        raise ToolError("Device returned an unsuccessful switch-state response.")
     ports = state.get("model", {}).get("ports", [])
     if isinstance(ports, list) and any(isinstance(p, dict) and not p.get("name") for p in ports):
         async with conn.port_names_lock:
@@ -279,17 +281,17 @@ async def kvm_switch_port(port: int, timeout_s: float = 10.0) -> dict[str, Any]:
     (true, false, or null if HDMI telemetry is unavailable).
     """
     if isinstance(port, bool) or not isinstance(port, int) or port < 0:
-        raise ValueError("port must be a nonnegative integer (zero-based).")
+        raise ToolError("port must be a nonnegative integer (zero-based).")
     if not 0.1 <= timeout_s <= 30.0:
-        raise ValueError("timeout_s must be between 0.1 and 30 seconds.")
+        raise ToolError("timeout_s must be between 0.1 and 30 seconds.")
     conn = _require_conn()
     async with conn.send_lock:
         if conn.held:
-            raise RuntimeError("Release held keys with kvm_release_all() before switching ports.")
+            raise ToolError("Release held keys with kvm_release_all() before switching ports.")
         state = await _switch_state(conn)
         ports = state.get("model", {}).get("ports", [])
         if port >= len(ports):
-            raise ValueError(f"port must be in 0..{len(ports) - 1} for this device.")
+            raise ToolError(f"port must be in 0..{len(ports) - 1} for this device.")
         summary = _switch_summary(state)
         if summary["active_port"] == port and summary["synced"]:
             return summary
@@ -298,7 +300,7 @@ async def kvm_switch_port(port: int, timeout_s: float = 10.0) -> dict[str, Any]:
         )
         response.raise_for_status()
         if not response.json().get("ok"):
-            raise RuntimeError("Device rejected the switch request; inspect kvm_switch_status().")
+            raise ToolError("Device rejected the switch request; inspect kvm_switch_status().")
         deadline = time.monotonic() + timeout_s
         while True:
             state = await _switch_state(conn)
@@ -308,7 +310,7 @@ async def kvm_switch_port(port: int, timeout_s: float = 10.0) -> dict[str, Any]:
                     summary["video_signal"] = await _wait_video_signal(conn)
                 return summary
             if time.monotonic() >= deadline:
-                raise RuntimeError(
+                raise ToolError(
                     f"Timed out confirming port {port}; selection is uncertain. "
                     "Inspect kvm_switch_status() before sending input."
                 )
@@ -402,7 +404,7 @@ async def _ws_send_key(conn: Connection, key: str, state: bool, finish: bool = F
 async def _ws_send_mouse_button(conn: Connection, button: str, state: bool) -> None:
     import json
     if button not in MOUSE_BUTTONS:
-        raise ValueError(f"unknown mouse button: {button}")
+        raise ToolError(f"unknown mouse button: {button}")
     await conn.ws.send(json.dumps({
         "event_type": "mouse_button",
         "event": {"button": button, "state": bool(state)},
@@ -466,7 +468,7 @@ class ConnectResult(TypedDict):
 def _load_credentials(profile: str | None = None) -> tuple[str, str, str, str | None]:
     path = os.environ.get("GLKVM_CREDENTIALS_FILE")
     if not path:
-        raise RuntimeError("Set GLKVM_CREDENTIALS_FILE to a SOPS-encrypted JSON or YAML file.")
+        raise ToolError("Set GLKVM_CREDENTIALS_FILE to a SOPS-encrypted JSON or YAML file.")
     try:
         result = subprocess.run(
             ["sops", "--decrypt", "--output-type", "json", os.path.expanduser(path)],
@@ -474,25 +476,25 @@ def _load_credentials(profile: str | None = None) -> tuple[str, str, str, str | 
         )
         credentials = json.loads(result.stdout)
     except (OSError, subprocess.SubprocessError, ValueError):
-        raise RuntimeError("Could not decrypt the KVM credential file with SOPS.") from None
+        raise ToolError("Could not decrypt the KVM credential file with SOPS.") from None
     if isinstance(credentials, dict) and "profiles" in credentials:
         profiles = credentials["profiles"]
         selected = profile if profile is not None else credentials.get("default_profile")
         if not isinstance(profiles, dict) or not isinstance(selected, str) or selected not in profiles:
-            raise RuntimeError("Select a configured KVM profile by name or set default_profile in the credential file.")
+            raise ToolError("Select a configured KVM profile by name or set default_profile in the credential file.")
         profile = selected
         credentials = profiles[selected]
     elif profile is not None:
-        raise RuntimeError("Named KVM profiles require a profiles map in the credential file.")
+        raise ToolError("Named KVM profiles require a profiles map in the credential file.")
     if not isinstance(credentials, dict) or any(
         not isinstance(credentials.get(key), str) or not credentials[key].strip()
         for key in ("host", "username", "password")
     ):
-        raise RuntimeError("KVM credential file requires nonempty host, username, and password strings.")
+        raise ToolError("KVM credential file requires nonempty host, username, and password strings.")
     host = credentials["host"]
     parsed = urlparse(host if "://" in host else f"https://{host}")
     if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment or parsed.path not in ("", "/"):
-        raise RuntimeError("KVM credential host must be an HTTPS hostname without credentials or a path.")
+        raise ToolError("KVM credential host must be an HTTPS hostname without credentials or a path.")
     return host, credentials["username"], credentials["password"], profile
 
 
@@ -511,7 +513,7 @@ async def kvm_connect(profile: str | None = None) -> ConnectResult:
         base_url = f"https://{host}"
     parsed = urlparse(base_url)
     if not parsed.hostname:
-        raise ValueError(f"invalid host: {host}")
+        raise ToolError(f"invalid host: {host}")
 
     # Self-signed cert is expected on a LAN-only device.
     http = httpx.AsyncClient(verify=False, timeout=HTTP_TIMEOUT_S, follow_redirects=False)
@@ -528,7 +530,7 @@ async def kvm_connect(profile: str | None = None) -> ConnectResult:
             raise RuntimeError("Login succeeded but no auth_token cookie returned.")
     except Exception:  # noqa: BLE001
         await http.aclose()
-        raise RuntimeError("KVM login failed; check the local credentials and device connectivity.") from None
+        raise ToolError("KVM login failed; check the local credentials and device connectivity.") from None
 
     # Open the control WebSocket. Pass the token as a query param so we don't
     # have to fight the websockets lib's cookie handling.
@@ -547,11 +549,12 @@ async def kvm_connect(profile: str | None = None) -> ConnectResult:
             ssl=sslctx if ws_scheme == "wss" else None,
             max_size=8 * 1024 * 1024,
             open_timeout=HTTP_TIMEOUT_S,
+            close_timeout=WS_CLOSE_TIMEOUT_S,
             ping_interval=None,  # we manage our own pings
         )
     except Exception:  # noqa: BLE001
         await http.aclose()
-        raise RuntimeError("KVM control connection failed.") from None
+        raise ToolError("KVM control connection failed.") from None
 
     conn = Connection(base_url, http, ws, live_snapshot_fallback=profile == "comet-q", cometx=cometx)
     conn.watchdog = asyncio.create_task(_watchdog_loop(conn), name="glkvm-watchdog")
@@ -589,7 +592,7 @@ async def kvm_disconnect() -> dict[str, Any]:
             except (asyncio.CancelledError, Exception):  # noqa: BLE001
                 pass
     try:
-        await conn.ws.close()
+        await asyncio.wait_for(conn.ws.close(), timeout=WS_CLOSE_TIMEOUT_S)
     except Exception:  # noqa: BLE001
         pass
     try:
@@ -659,7 +662,7 @@ async def kvm_send_keys(combo: str) -> dict[str, Any]:
     conn = _require_conn()
     parts = [p.strip() for p in combo.split("+") if p.strip()]
     if not parts:
-        raise ValueError("empty combo")
+        raise ToolError("empty combo")
 
     if len(parts) == 1:
         key = resolve_key_name(parts[0])
@@ -824,9 +827,31 @@ def _check_snapshot_status(response: httpx.Response) -> None:
         raise ToolError(f"KVM snapshot request failed with HTTP {response.status_code}.") from None
 
 
+class _LiveCaptureError(Exception):
+    """Sanitized, secret-free failure detail from the Comet Q WebRTC fallback."""
+
+    def __init__(self, stage: str, reason: str) -> None:
+        super().__init__(f"{stage}: {reason}")
+        self.stage = stage
+        self.reason = reason
+
+
+def _live_error_reason(exc: Exception) -> str:
+    if isinstance(exc, _LiveCaptureError):
+        return exc.reason
+    if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
+        return "timed out"
+    response = getattr(exc, "response", None)
+    status_code = getattr(response, "status_code", None)
+    if isinstance(status_code, int):
+        return f"HTTP {status_code}"
+    return type(exc).__name__
+
+
 async def _capture_live_jpeg(conn: Connection, max_width: int | None, quality: int) -> bytes:
     from aiortc import RTCConfiguration, RTCPeerConnection, RTCSessionDescription
 
+    stage = "janus_connect"
     device = urlparse(conn.base_url)
     addresses = await asyncio.get_running_loop().getaddrinfo(device.hostname, None, type=socket.SOCK_DGRAM)
     device_ips = {address[4][0] for address in addresses}
@@ -845,7 +870,7 @@ async def _capture_live_jpeg(conn: Connection, max_width: int | None, quality: i
     try:
         async with websockets.connect(
             f"wss://{device.netloc}/janus/ws?{query}", ssl=tls,
-            subprotocols=["janus-protocol"], close_timeout=1,
+            subprotocols=["janus-protocol"], close_timeout=WS_CLOSE_TIMEOUT_S,
         ) as ws:
             async def send(method, **fields):
                 transaction = uuid.uuid4().hex
@@ -856,7 +881,9 @@ async def _capture_live_jpeg(conn: Connection, max_width: int | None, quality: i
                 while True:
                     message = json.loads(await ws.recv())
                     if message.get("janus") == "error" and message.get("transaction") == transaction:
-                        raise ValueError("Janus rejected the request")
+                        code = message.get("error", {}).get("code") if isinstance(message.get("error"), dict) else None
+                        detail = f"Janus rejected request (code {code})" if isinstance(code, int) else "Janus rejected request"
+                        raise _LiveCaptureError(stage, detail)
                     if message.get("janus") != kind:
                         continue
                     if route is None and message.get("transaction") == transaction:
@@ -864,16 +891,25 @@ async def _capture_live_jpeg(conn: Connection, max_width: int | None, quality: i
                     if route is not None and (message.get("session_id"), message.get("sender")) == route:
                         plugin = message.get("plugindata", {}).get("data", {})
                         if plugin.get("error") or plugin.get("error_code"):
-                            raise ValueError("Camera stream request failed")
+                            code = plugin.get("error_code")
+                            detail = (
+                                f"Camera stream request failed (code {code})"
+                                if isinstance(code, int)
+                                else "Camera stream request failed"
+                            )
+                            raise _LiveCaptureError(stage, detail)
                         if message.get("jsep", {}).get("type") == "offer":
                             return message
 
+            stage = "janus_create"
             session = (await receive("success", transaction=await send("create")))["data"]["id"]
             try:
+                stage = "janus_attach"
                 handle = (await receive("success", transaction=await send(
                     "attach", session_id=session, plugin="janus.plugin.ustreamer",
                 )))["data"]["id"]
                 route = {"session_id": session, "handle_id": handle}
+                stage = "janus_watch"
                 await send("message", **route, body={"request": "features"})
                 await send("message", **route, body={"request": "watch", "params": {
                     "orientation": 0, "audio": False, "video": True,
@@ -882,6 +918,7 @@ async def _capture_live_jpeg(conn: Connection, max_width: int | None, quality: i
                 # The uStreamer offer is an event without the watch transaction ID.
                 offer = (await receive("event", route=(session, handle)))["jsep"]
                 # The device can advertise public ICE candidates even on its LAN console.
+                stage = "webrtc_negotiate"
                 sdp = "\r\n".join(
                     line for line in offer["sdp"].splitlines()
                     if not line.startswith("a=candidate:") or line.split()[4:5] and line.split()[4] in device_ips
@@ -893,20 +930,29 @@ async def _capture_live_jpeg(conn: Connection, max_width: int | None, quality: i
                 await send("message", **route, body={"request": "start"}, jsep={
                     "type": "answer", "sdp": peer.localDescription.sdp, "trickle": False,
                 })
+                stage = "webrtc_frame"
                 frame = await (await video).recv()
             finally:
                 try:
                     await asyncio.wait_for(send("destroy", session_id=session), timeout=1)
                 except (asyncio.TimeoutError, websockets.WebSocketException):
                     pass
+    except _LiveCaptureError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise _LiveCaptureError(stage, _live_error_reason(exc)) from None
     finally:
         await peer.close()
 
-    with frame.to_image() as image, io.BytesIO() as buffer:
-        if max_width is not None and image.width > max_width:
-            image.thumbnail((max_width, image.height), PILImage.Resampling.LANCZOS)
-        image.save(buffer, format="JPEG", quality=quality)
-        return buffer.getvalue()
+    stage = "jpeg_encode"
+    try:
+        with frame.to_image() as image, io.BytesIO() as buffer:
+            if max_width is not None and image.width > max_width:
+                image.thumbnail((max_width, image.height), PILImage.Resampling.LANCZOS)
+            image.save(buffer, format="JPEG", quality=quality)
+            return buffer.getvalue()
+    except Exception as exc:  # noqa: BLE001
+        raise _LiveCaptureError(stage, _live_error_reason(exc)) from None
 
 
 async def _snapshot_get(conn: Connection, url: str, params: dict[str, str], deadline: float) -> httpx.Response:
@@ -950,12 +996,34 @@ async def _get_snapshot(conn: Connection, preview: bool, max_width: int, quality
     if response.is_success and _is_jpeg(response.content):
         return response
     if conn.live_snapshot_fallback:
+        snapshot_detail = "snapshot returned non-JPEG" if response.is_success else f"snapshot HTTP {response.status_code}"
         try:
             jpeg = await asyncio.wait_for(
-                _capture_live_jpeg(conn, max_width if preview else None, quality), timeout=15,
+                _capture_live_jpeg(conn, max_width if preview else None, quality),
+                timeout=LIVE_CAPTURE_TIMEOUT_S,
             )
-        except Exception:
-            raise ToolError("Comet Q could not capture a live frame. Check the video in the KVM web console.") from None
+        except _LiveCaptureError as exc:
+            LOG.warning("Comet Q live frame capture failed (%s; %s: %s)", snapshot_detail, exc.stage, exc.reason)
+            raise ToolError(
+                f"Comet Q could not capture a live frame ({snapshot_detail}; "
+                f"live fallback failed at {exc.stage}: {exc.reason}). "
+                "Check the video in the KVM web console."
+            ) from None
+        except (TimeoutError, asyncio.TimeoutError):
+            LOG.warning("Comet Q live frame capture timed out (%s; timeout=%ss)", snapshot_detail, LIVE_CAPTURE_TIMEOUT_S)
+            raise ToolError(
+                f"Comet Q could not capture a live frame ({snapshot_detail}; "
+                f"live fallback timed out after {LIVE_CAPTURE_TIMEOUT_S:g}s). "
+                "Check the video in the KVM web console."
+            ) from None
+        except Exception as exc:  # noqa: BLE001
+            reason = _live_error_reason(exc)
+            LOG.warning("Comet Q live frame capture failed (%s; %s)", snapshot_detail, reason)
+            raise ToolError(
+                f"Comet Q could not capture a live frame ({snapshot_detail}; "
+                f"live fallback failed: {reason}). "
+                "Check the video in the KVM web console."
+            ) from None
         return httpx.Response(200, content=jpeg, headers={"content-type": "image/jpeg"})
     raise ToolError("KVM snapshot did not contain a valid JPEG. Check the live stream in the KVM web console.")
 

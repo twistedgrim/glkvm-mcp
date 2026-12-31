@@ -81,37 +81,37 @@ class SwitchTest(unittest.IsolatedAsyncioTestCase):
     async def test_invalid_arguments_do_not_make_requests(self):
         for port, timeout in [(-1, 10), (True, 10), (1.5, 10), (0, 0), (0, 31), (0, float("nan"))]:
             with self.subTest(port=port, timeout=timeout):
-                with self.assertRaises(ValueError):
+                with self.assertRaises(self.mod.ToolError):
                     await self.mod.kvm_switch_port(port, timeout)
         self.assertFalse(self.requests)
 
     async def test_port_outside_advertised_model_does_not_post(self):
         self.queue(state())
-        with self.assertRaises(ValueError):
+        with self.assertRaises(self.mod.ToolError):
             await self.mod.kvm_switch_port(4)
         self.assertEqual(len(self.requests), 1)
 
     async def test_held_keys_block_switch_without_requests(self):
         self.mod._conn.held["ControlLeft"] = 1
-        with self.assertRaisesRegex(RuntimeError, "Release held keys"):
+        with self.assertRaisesRegex(self.mod.ToolError, "Release held keys"):
             await self.mod.kvm_switch_port(1)
         self.assertFalse(self.requests)
 
     async def test_unsupported_device(self):
         for status in (404, 405):
             self.queue({}, status)
-            with self.assertRaisesRegex(RuntimeError, "does not expose"):
+            with self.assertRaisesRegex(self.mod.ToolError, "does not expose"):
                 await self.mod.kvm_switch_status()
 
     async def test_rejected_state(self):
         self.queue({"ok": False, "result": {}})
-        with self.assertRaisesRegex(RuntimeError, "unsuccessful"):
+        with self.assertRaisesRegex(self.mod.ToolError, "unsuccessful"):
             await self.mod.kvm_switch_status()
 
     async def test_rejected_selection(self):
         self.queue(state())
         self.queue({"ok": False})
-        with self.assertRaisesRegex(RuntimeError, "rejected"):
+        with self.assertRaisesRegex(self.mod.ToolError, "rejected"):
             await self.mod.kvm_switch_port(1)
 
     async def test_timeout_does_not_claim_success_or_switch_again(self):
@@ -119,7 +119,7 @@ class SwitchTest(unittest.IsolatedAsyncioTestCase):
         self.queue({"ok": True})
         self.queue(state(2, True))
         with patch.object(self.mod.time, "monotonic", side_effect=[0, 2]):
-            with self.assertRaisesRegex(RuntimeError, "selection is uncertain"):
+            with self.assertRaisesRegex(self.mod.ToolError, "selection is uncertain"):
                 await self.mod.kvm_switch_port(1, timeout_s=1)
         self.assertEqual([r.method for r in self.requests], ["GET", "POST", "GET"])
 
@@ -130,7 +130,7 @@ class SwitchTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_requires_connection(self):
         self.mod._conn = None
-        with self.assertRaisesRegex(RuntimeError, "Not connected"):
+        with self.assertRaisesRegex(self.mod.ToolError, r"Not connected\. Call kvm_connect\(\) first\."):
             await self.mod.kvm_switch_status()
 
 
