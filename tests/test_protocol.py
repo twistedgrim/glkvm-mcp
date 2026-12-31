@@ -56,6 +56,20 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(disconnect["isError"])
         self.assertIs(disconnect["structuredContent"]["connected"], False)
 
+        switch_err = await self.send("tools/call", {
+            **metadata, "name": "kvm_switch_status", "arguments": {},
+        })
+        self.assertTrue(switch_err["isError"])
+        switch_text = " ".join(block.get("text", "") for block in switch_err.get("content", []))
+        self.assertIn("Not connected. Call kvm_connect() first.", switch_text)
+
+        connect_err = await self.send("tools/call", {
+            **metadata, "name": "kvm_connect", "arguments": {"profile": "missing"},
+        })
+        self.assertTrue(connect_err["isError"])
+        connect_text = " ".join(block.get("text", "") for block in connect_err.get("content", []))
+        self.assertIn("GLKVM_CREDENTIALS_FILE", connect_text)
+
     async def test_july_28_discovery_and_tools_without_initialize(self):
         metadata = {"_meta": {
             "io.modelcontextprotocol/protocolVersion": MODERN,

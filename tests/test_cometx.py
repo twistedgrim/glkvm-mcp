@@ -59,6 +59,7 @@ class StreamSubscriptionTest(unittest.IsolatedAsyncioTestCase):
                 await mod.kvm_connect()
                 try:
                     self.assertIn(f"stream={stream}", connect.await_args.args[0])
+                    self.assertEqual(connect.await_args.kwargs["close_timeout"], mod.WS_CLOSE_TIMEOUT_S)
                     self.assertEqual(mod._conn.live_snapshot_fallback, profile == "comet-q")
                 finally:
                     await mod.kvm_disconnect()
